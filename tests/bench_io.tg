@@ -1,0 +1,37 @@
+# tigr-winsock / bench_io.tg - loopback throughput of ws_send_some / ws_recv_some (not a pass/fail test).
+#   daomai build tests/bench_io.tg --path . --path winsock/exports -o bench_io.exe
+from ws_sock import ws_listen, ws_local_port, ws_connect, ws_accept, ws_send_some, ws_recv_some, ws_close, ws_now_ms
+
+lfd: int = ws_listen(0)
+port: int = ws_local_port(lfd)
+cfd: int = ws_connect("127.0.0.1", port, 3000)
+sfd: int = ws_accept(lfd, 3000)
+total: int = 33554432
+chunk: bytearray = bytearray(65536)
+sink: bytearray = bytearray(65536)
+sent: int = 0
+got: int = 0
+t0: int = ws_now_ms()
+while got < total:
+    if sent < total:
+        w: int = ws_send_some(cfd, chunk, 0, 65536)
+        if w > 0:
+            sent += w
+    r: int = ws_recv_some(sfd, sink, 0, 65536, 0)
+    if r > 0:
+        got += r
+ms: int = ws_now_ms() - t0
+print("ws_send_some/ws_recv_some 32 MiB in " + str(ms) + " ms = " + str(total // 1000 // (ms + 1)) + " MB/s")
+# many small reads: 20000 x 16 bytes with a 64 KiB buffer offered (the weak case)
+small: bytearray = bytearray(16)
+big: bytearray = bytearray(65536)
+t1: int = ws_now_ms()
+n: int = 0
+while n < 20000:
+    ws_send_some(cfd, small, 0, 16)
+    ws_recv_some(sfd, big, 0, 65536, 1000)
+    n += 1
+print("20000 x (send 16 B, recv_some with a 64 KiB buffer): " + str(ws_now_ms() - t1) + " ms")
+ws_close(cfd)
+ws_close(sfd)
+ws_close(lfd)

@@ -156,9 +156,16 @@ prints the server version and the device count, never serial numbers.
 
 ## Verification
 
-The source checkout includes loopback socket tests, an in-process ADB fixture, a 6 MiB echo and a 50-connection test under `tests/`. From a consumer project with the modules installed, copy the tests and `ws_testkit.tg` into the project and build each test with `daomai build TEST.tg -o test.exe`.
+```sh
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Daomai daomai.exe -BytesutilDir <tigr-bytesutil> -AdbDir <tigr-adb>
+```
 
-The send and receive calls use temporary contiguous buffers for the FFI. Their public offsets, timeouts and result codes stay the same. Tests cover protocol and transfer correctness. The release has no comparative throughput measurement.
+Loopback socket tests (70 + 7 + 11 checks: basics, 50 connections, a 6 MiB echo) and the in-process ADB fixture (21 checks), all on ports the system picks. Native Windows x64 builds only.
 
+## Version 0.2.0: what changed
+
+* `ws_send_some` and `ws_recv_some` no longer allocate. 0.1.x made a fresh `bytearray(n)` (zero filled, `n` = the caller's capacity, often 64 KiB) on every call and the compiler packed it again for the FFI call. Now one process-wide native block (`WS_IO_CHUNK` = 64 KiB) is passed to `send`/`recv` by address and only the bytes moved are copied. A call moves at most `WS_IO_CHUNK` bytes (a short count was always legal for these two functions; `ws_send_all` and `ws_recv_exact` loop).
+* Measured on DaoMai 0.2.4, Windows x64, loopback: 32 MiB through `ws_send_some`/`ws_recv_some` 829 ms (40 MB/s) before, 206 ms (162 MB/s) after; 20,000 small reads offered a 64 KiB buffer 14,130 ms before, 239 ms after (`tests/bench_io.tg`).
+* **Breaking changes: none.** Every exported name, signature and result code is unchanged (`WS_IO_CHUNK` is new).
+* This module stays Windows only on purpose, because existing consumers (`DaoMaiViewPhone-Tigr`) use its Winsock-level names (`ws_*`, `WSA*`, the raw externs). New code, and anything that must run on Linux, should use `tigr-net` (`tigr_net`: IPv4/IPv6, TCP and UDP, one API on Windows and Linux, address types, a poller). Migration is not required.
 See [MODULE_MAP.md](MODULE_MAP.md) for dependencies.
-

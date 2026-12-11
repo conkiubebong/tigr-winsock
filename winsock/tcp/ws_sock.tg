@@ -186,8 +186,19 @@ def freeaddrinfo(ai: int) -> None:                           # VOID freeaddrinfo
 
 # -------------------------------------------------------------- state ---
 
+WS_IO_CHUNK: int = 65536      # most bytes one ws_send_some / ws_recv_some call moves
+_ws_scratch: int = 0          # one native block shared by send/recv: no allocation per call
 _ws_started: int = 0          # 1 after a successful WSAStartup
 _ws_done: int = 0             # bytes moved by the last send_all / recv_exact, also on failure
+
+def _ws_scratch_block() -> int:
+    """The address of the process-wide I/O block (WS_IO_CHUNK bytes, made on first use).
+    send/recv take this address instead of a list, so the compiler does not pack and
+    unpack a list around every call."""
+    global _ws_scratch
+    if _ws_scratch == 0:
+        _ws_scratch = mem.alloc(WS_IO_CHUNK)
+    return _ws_scratch
 
 # -------------------------------------------------------------- clock ---
 
@@ -662,10 +673,12 @@ def ws_send_some(fd: int, buf: bytearray, off: int, n: int) -> int:
         return -WSAEFAULT
     if n == 0:
         return 0
-    chunk: bytearray = bytearray(n)
+    if n > WS_IO_CHUNK:
+        n = WS_IO_CHUNK
+    blk: int = _ws_scratch_block()
     for i in range(n):
-        chunk[i] = buf[off + i]
-    r: int = int(send(fd, chunk, i32(n), i32(0)))
+        mem.write_u8(blk + i, int(buf[off + i]))
+    r: int = int(send(fd, blk, i32(n), i32(0)))
     if r >= 0:
         return r
     e: int = _ws_last()
@@ -683,12 +696,14 @@ def ws_recv_some(fd: int, buf: bytearray, off: int, cap: int, timeout_ms: int) -
     if cap == 0:
         return -WSAEINVAL
     dl: int = ws_deadline(timeout_ms)
-    chunk: bytearray = bytearray(cap)
+    if cap > WS_IO_CHUNK:
+        cap = WS_IO_CHUNK
+    blk: int = _ws_scratch_block()
     while True:
-        r: int = int(recv(fd, chunk, i32(cap), i32(0)))
+        r: int = int(recv(fd, blk, i32(cap), i32(0)))
         if r >= 0:
             for i in range(r):
-                buf[off + i] = chunk[i]
+                buf[off + i] = u8(mem.read_u8(blk + i))
             return r
         e: int = _ws_last()
         if e != -WSAEWOULDBLOCK:

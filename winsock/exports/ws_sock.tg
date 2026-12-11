@@ -14,3 +14,4 @@ from winsock.tcp.ws_sock import ws_parse_ipv4, ws_ipv4_text, ws_resolve_ipv4, ws
 from winsock.tcp.ws_sock import ws_close, ws_shutdown, _ws_new_tcp, _ws_clamp_timeout, ws_wait, _ws_fdset_one, ws_connect, ws_listen_on
 from winsock.tcp.ws_sock import ws_listen, ws_local_port, ws_accept, _ws_range_ok, ws_send_some, ws_recv_some, ws_send_all, ws_recv_exact
 from winsock.tcp.ws_sock import ws_last_count, ws_send_text, _ws_poll_call, _ws_pfd_grow, _ws_pfd_put, _ws_pfd_revents, WsPoller
+from winsock.tcp.ws_sock import WS_IO_CHUNK

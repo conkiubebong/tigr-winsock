@@ -16,6 +16,8 @@ Install with `daomai install tigr-winsock`. Imports: `winsock`, `ws_sock`, `adb_
 
 The socket wrapper supports IPv4 TCP and single-threaded polling. Its ADB helpers connect to a local host service.
 
+Direct imports of this module's sources: mem and 	ime (compiler built-ins). Dependencies of the ADB part: 	igr-bytesutil (ytesutil, hexcodec, strbytes) and 	igr-adb (hostproto), used by winsock/adb/adb_transport.tg.
+
 ## Source ownership
 
 - `tests/adb_live_check.tg`

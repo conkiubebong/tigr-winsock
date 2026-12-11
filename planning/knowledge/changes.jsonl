@@ -1,2 +1,0 @@
-{"ticket":"module-release","summary":"Pass packed buffers through typed native FFI and validate ranges without overflow. Public contract unchanged."}
-{"ticket":"module-layout","summary":"Group sources by responsibility and preserve existing public imports through compatibility exports."}
