@@ -23,9 +23,7 @@
     }
   },
   "imports": [
-    "winsock",
-    "ws_sock",
-    "adb_transport"
+    "winsock"
   ],
   "verified_targets": [
     "windows-x64"

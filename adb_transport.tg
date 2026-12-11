@@ -1,5 +1,0 @@
-# Compatibility entry for adb_transport.
-from ws_sock import ws_connect, ws_set_nodelay, ws_close, ws_send_text, ws_recv_exact, ws_err_name, ws_init, WSAEINVAL
-from hostproto import host_request_frame, is_okay_status, is_fail_status, hex4_len_of, adb_version_of
-from winsock.adb.adb_transport import ADB_E_PROTOCOL, ADB_E_FAIL, AdbReply, adb_err_name, adb_connect, adb_send_request, adb_read_ascii, adb_read_status
-from winsock.adb.adb_transport import _adb_hex4_ok, adb_read_hex4_text, adb_request, adb_host_query, adb_count_lines, GetExtendedTcpTable, adb_tcp_listening
