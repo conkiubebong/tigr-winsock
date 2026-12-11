@@ -1,5 +1,5 @@
 # tigr-winsock / bench_io.tg - loopback throughput of ws_send_some / ws_recv_some (not a pass/fail test).
-#   daomai build tests/bench_io.tg --path . --path winsock/exports -o bench_io.exe
+#   daomai build tests/bench_io.tg --path . -o bench_io.exe
 from ws_sock import ws_listen, ws_local_port, ws_connect, ws_accept, ws_send_some, ws_recv_some, ws_close, ws_now_ms
 
 lfd: int = ws_listen(0)

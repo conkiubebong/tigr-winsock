@@ -7,7 +7,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-winsock-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 Set-Location $root
-$paths = @('--path', $root, '--path', "$root\winsock\exports", '--path', "$root\tests")
+$paths = @('--path', $root, '--path', "$root\tests")
 foreach ($d in @($BytesutilDir, $AdbDir)) {
     if ($d -ne '') {
         $paths += @('--path', $d)

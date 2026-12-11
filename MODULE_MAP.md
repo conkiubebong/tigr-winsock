@@ -30,8 +30,8 @@ Direct imports of this module's sources: mem and 	ime (compiler built-ins). Depe
 - `tests/ws_testkit.tg`
 
 - `winsock/__init__.tg`
-- `winsock/exports/ws_sock.tg`
-- `winsock/exports/adb_transport.tg`
+- `ws_sock.tg`
+- `adb_transport.tg`
 
 ## Public API
 
@@ -115,8 +115,8 @@ Direct imports of this module's sources: mem and 	ime (compiler built-ins). Depe
 ## Package entry points
 
 - `winsock` → `winsock/__init__.tg`
-- `ws_sock` → `winsock/exports/ws_sock.tg`
-- `adb_transport` → `winsock/exports/adb_transport.tg`
+- `ws_sock` → `ws_sock.tg`
+- `adb_transport` → `adb_transport.tg`
 
 ## Dependencies
 
@@ -141,9 +141,9 @@ Direct imports of this module's sources: mem and 	ime (compiler built-ins). Depe
 - `winsock/tcp/ws_sock.tg` → `mem`
 - `winsock/tcp/ws_sock.tg` → `time`
 - `tests/ws_testkit.tg` → `sys`
-- `winsock/exports/ws_sock.tg` → `winsock.tcp.ws_sock`
-- `winsock/exports/adb_transport.tg` → `ws_sock`
-- `winsock/exports/adb_transport.tg` → `hostproto`
-- `winsock/exports/adb_transport.tg` → `winsock.adb.adb_transport`
+- `ws_sock.tg` → `winsock.tcp.ws_sock`
+- `adb_transport.tg` → `ws_sock`
+- `adb_transport.tg` → `hostproto`
+- `adb_transport.tg` → `winsock.adb.adb_transport`
 - `winsock/__init__.tg` → `winsock.tcp.ws_sock`
 - `winsock/__init__.tg` → `winsock.adb.adb_transport`

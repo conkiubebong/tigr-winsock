@@ -24,7 +24,7 @@ daomai install tigr-winsock
 
 ## Source layout
 
-The main package is `winsock`. Use `from winsock import WsPoller` for the package entry point. The implementation is grouped under `winsock/tcp/`, `winsock/adb/`. The ZIP preserves existing import names through the compatibility entries in `winsock/exports/`. For a source checkout, include the repo root and that exports directory in the search paths.
+The main package is `winsock`. Use `from winsock import WsPoller` for the package entry point. The implementation is grouped under `winsock/tcp/`, `winsock/adb/`. The ZIP preserves existing import names through the compatibility entries `ws_sock.tg` and `adb_transport.tg` at the repository root. For a source checkout, put the repo root in the search paths.
 
 ## Import
 
