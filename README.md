@@ -2,6 +2,18 @@
 
 Native IPv4 TCP sockets and ADB host protocol transport for Windows x64.
 
+## Capabilities
+
+Install with `daomai install tigr-winsock`. Imports: `winsock`, `ws_sock`, `adb_transport`. Depends on `tigr-bytesutil` and `tigr-adb`. Uses Windows Winsock. Verified targets: Windows x64 native. See the [consumer example](#import).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Connect or listen on nonblocking TCP sockets and transfer bytes before deadlines | `ws_connect`, `ws_listen`, `ws_accept`, `ws_send_all`, `ws_recv_exact` | `winsock/tcp/ws_sock.tg` |
+| Wait on several sockets with Winsock polling | `WsPoller` | `winsock/tcp/ws_sock.tg` |
+| Send framed requests and read ADB host command replies | `adb_connect`, `adb_host_query`, `adb_request`, `AdbReply` | `winsock/adb/adb_transport.tg` |
+
+The socket wrapper supports IPv4 TCP and single-threaded polling. Its ADB helpers connect to a local host service.
+
 ## Install
 
 ```sh
