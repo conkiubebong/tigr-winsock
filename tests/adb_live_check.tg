@@ -1,0 +1,58 @@
+# tigr-winsock / adb_live_check.tg - read-only live check against the adb
+# server of this PC.
+#
+# Rules: connect to 127.0.0.1:5037 only if the system listener table already
+# shows a listener there (no adb server is started, adb.exe is not run);
+# send exactly two host queries, host:version and host:devices-l, each on
+# its own connection; nothing that reaches a device. Prints the server
+# version and the number of devices only (no serial numbers).
+# Exit 0 on success or SKIP, 1 on failure.
+
+import sys
+from ws_sock import ws_init, ws_cleanup, ws_deadline, ws_close
+from adb_transport import AdbReply, adb_connect, adb_host_query, adb_count_lines, adb_tcp_listening, adb_err_name
+from hostproto import adb_version_of
+
+ADB_PORT: int = 5037
+
+failed: int = 0
+listening: int = adb_tcp_listening(ADB_PORT)
+if listening < 0:
+    print("adb_live_check: FAIL listener table unreadable: " + str(listening))
+    sys.exit(1)
+if listening == 0:
+    print("adb_live_check: SKIP nothing listens on 127.0.0.1:5037")
+    sys.exit(0)
+if ws_init() != 0:
+    print("adb_live_check: FAIL WSAStartup")
+    sys.exit(1)
+
+fd: int = adb_connect(ADB_PORT, 5000)
+if fd < 0:
+    print("adb_live_check: FAIL connect: " + adb_err_name(fd))
+    sys.exit(1)
+rep: AdbReply = adb_host_query(fd, "host:version", ws_deadline(5000))
+ws_close(fd)
+if rep.rc < 0 or not rep.okay:
+    print("adb_live_check: FAIL host:version: " + adb_err_name(rep.rc))
+    failed += 1
+else:
+    print("adb_live_check: host:version OKAY, server version " + str(adb_version_of(rep.text)))
+
+fd2: int = adb_connect(ADB_PORT, 5000)
+if fd2 < 0:
+    print("adb_live_check: FAIL connect: " + adb_err_name(fd2))
+    sys.exit(1)
+rep2: AdbReply = adb_host_query(fd2, "host:devices-l", ws_deadline(5000))
+ws_close(fd2)
+if rep2.rc < 0 or not rep2.okay:
+    print("adb_live_check: FAIL host:devices-l: " + adb_err_name(rep2.rc))
+    failed += 1
+else:
+    print("adb_live_check: host:devices-l OKAY, devices " + str(adb_count_lines(rep2.text)))
+
+ws_cleanup()
+print("adb_live_check: passed=" + str(2 - failed) + " failed=" + str(failed))
+if failed != 0:
+    sys.exit(1)
+sys.exit(0)

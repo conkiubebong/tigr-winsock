@@ -1,0 +1,124 @@
+# tigr-winsock / test_adb_transport.tg - adb_transport against a fake adb
+# server in this process (a loopback listener on an ephemeral port): framing
+# of the request on the wire, OKAY + payload, FAIL + message, OKAY without
+# payload, a garbage status, a server that closes mid-reply, a server that
+# never answers (deadline), plus the listener-table check.
+
+from ws_sock import ws_init, ws_cleanup, ws_deadline, ws_listen, ws_local_port, ws_accept, ws_recv_exact, ws_send_text, ws_close, ws_now_ms, WSAETIMEDOUT, WS_E_EOF
+from adb_transport import AdbReply, adb_connect, adb_host_query, adb_request, adb_count_lines, adb_tcp_listening, adb_err_name, ADB_E_PROTOCOL
+from hostproto import adb_version_of
+from bytesutil import hex4_of_int
+from ws_testkit import wt_check, wt_check_eq, wt_finish
+
+def server_read_request(sfd: int) -> str:
+    """Read one framed request on the fake server side; the command text."""
+    h: bytearray = bytearray(4)
+    r: int = ws_recv_exact(sfd, h, 0, 4, ws_deadline(2000))
+    if r < 0:
+        return "<err " + adb_err_name(r) + ">"
+    t: str = h.decode_utf8(4)
+    n: int = 0
+    i: int = 0
+    while i < 4:
+        c: int = ord(t[i])
+        d: int = c - 48
+        if c >= 97:
+            d = c - 87
+        n = n * 16 + d
+        i += 1
+    body: bytearray = bytearray(n + 1)
+    r2: int = ws_recv_exact(sfd, body, 0, n, ws_deadline(2000))
+    if r2 < 0:
+        return "<err " + adb_err_name(r2) + ">"
+    return t + body.decode_utf8(n)
+
+wt_check_eq(ws_init(), 0, "WSAStartup")
+lfd: int = ws_listen(0)
+port: int = ws_local_port(lfd)
+wt_check_eq(adb_tcp_listening(port), 1, "listener table shows our listener")
+
+# 1. host:version -> OKAY 0004 0029. The client writes its request and the
+# kernel buffers it, so the fake server can answer afterwards (one thread).
+c1: int = adb_connect(port, 2000)
+s1: int = ws_accept(lfd, 2000)
+wt_check(c1 >= 0 and s1 >= 0, "pair 1")
+ws_send_text(s1, "OKAY00040029", ws_deadline(1000))   # reply queued before the query is read
+rep: AdbReply = adb_host_query(c1, "host:version", ws_deadline(2000))
+wt_check(server_read_request(s1) == "000chost:version", "request framed as 000chost:version")
+wt_check(rep.rc >= 0 and rep.okay, "version query OKAY: " + adb_err_name(rep.rc))
+wt_check_eq(adb_version_of(rep.text), 41, "version 0x29")
+ws_close(c1)
+ws_close(s1)
+
+# 2. host:devices-l -> OKAY with two device lines
+c2: int = adb_connect(port, 2000)
+s2: int = ws_accept(lfd, 2000)
+lines: str = "AAA device product:x model:y transport_id:1\nBBB offline transport_id:2\n"
+hexlen: str = hex4_of_int(len(lines))
+wt_check(hexlen == "0047", "fake devices payload length 0x47: " + hexlen)
+ws_send_text(s2, "OKAY" + hexlen + lines, ws_deadline(1000))
+rep2: AdbReply = adb_host_query(c2, "host:devices-l", ws_deadline(2000))
+wt_check(server_read_request(s2) == "000ehost:devices-l", "devices-l framed")
+wt_check(rep2.okay and rep2.text == lines, "devices-l payload")
+wt_check_eq(adb_count_lines(rep2.text), 2, "two devices")
+ws_close(c2)
+ws_close(s2)
+
+# 3. FAIL with a message
+c3: int = adb_connect(port, 2000)
+s3: int = ws_accept(lfd, 2000)
+ws_send_text(s3, "FAIL0010device not found", ws_deadline(1000))
+rep3: AdbReply = adb_request(c3, "host:transport:none", ws_deadline(2000))
+wt_check(rep3.rc >= 0 and not rep3.okay, "FAIL reported as a result")
+wt_check(rep3.text == "device not found", "FAIL message: " + rep3.text)
+ws_close(c3)
+ws_close(s3)
+
+# 4. OKAY without payload (transport switch)
+c4: int = adb_connect(port, 2000)
+s4: int = ws_accept(lfd, 2000)
+ws_send_text(s4, "OKAY", ws_deadline(1000))
+rep4: AdbReply = adb_request(c4, "host:transport-id:7", ws_deadline(2000))
+wt_check(rep4.rc == 0 and rep4.okay, "bare OKAY")
+wt_check(server_read_request(s4) == "0013host:transport-id:7", "transport request framed")
+ws_close(c4)
+ws_close(s4)
+
+# 5. garbage status
+c5: int = adb_connect(port, 2000)
+s5: int = ws_accept(lfd, 2000)
+ws_send_text(s5, "HTTP/1.1 400", ws_deadline(1000))
+rep5: AdbReply = adb_host_query(c5, "host:version", ws_deadline(2000))
+wt_check_eq(rep5.rc, -ADB_E_PROTOCOL, "garbage status is a protocol error")
+ws_close(c5)
+ws_close(s5)
+
+# 6. server closes in the middle of the payload
+c6: int = adb_connect(port, 2000)
+s6: int = ws_accept(lfd, 2000)
+ws_send_text(s6, "OKAY0010short", ws_deadline(1000))
+ws_close(s6)
+rep6: AdbReply = adb_host_query(c6, "host:devices-l", ws_deadline(2000))
+# The request reaches an already closed socket, so Windows may answer it with
+# RST: EOF, WSAECONNRESET or WSAECONNABORTED are all a detected peer close.
+wt_check(rep6.rc == -WS_E_EOF or rep6.rc == -10054 or rep6.rc == -10053, "truncated reply: " + adb_err_name(rep6.rc))
+ws_close(c6)
+
+# 7. server never answers: the deadline ends the query
+c7: int = adb_connect(port, 2000)
+s7: int = ws_accept(lfd, 2000)
+t0: int = ws_now_ms()
+rep7: AdbReply = adb_host_query(c7, "host:version", ws_deadline(200))
+t1: int = ws_now_ms()
+wt_check_eq(rep7.rc, -WSAETIMEDOUT, "silent server: timeout")
+wt_check(t1 - t0 >= 190 and t1 - t0 < 2000, "deadline respected (" + str(t1 - t0) + " ms)")
+ws_close(c7)
+ws_close(s7)
+
+wt_check_eq(adb_count_lines(""), 0, "no devices")
+wt_check_eq(adb_count_lines("X device\r\n\r\n"), 1, "CRLF and blank lines")
+
+ws_close(lfd)
+wt_check_eq(adb_tcp_listening(port), 0, "closed listener gone from the table")
+ws_cleanup()
+wt_finish("test_adb_transport")

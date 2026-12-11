@@ -1,0 +1,143 @@
+# tigr-winsock / test_basic.tg - startup, address parsing, listen/connect/accept
+# on loopback, TCP_NODELAY, small echo, partial reads, recv timeout, refused
+# connect, peer close. Native only: `tigr build test_basic.tg -o out\test_basic.exe`.
+
+from ws_sock import ws_init, ws_cleanup, ws_now_ms, ws_deadline, ws_err_name, ws_error, WsError, ws_parse_ipv4, ws_ipv4_text, ws_resolve_ipv4, ws_listen, ws_local_port, ws_connect, ws_accept, ws_set_nodelay, ws_get_nodelay, ws_send_all, ws_recv_some, ws_recv_exact, ws_last_count, ws_send_text, ws_shutdown, ws_close, ws_sockaddr_in, WS_SHUT_WR, WS_E_EOF, WSAETIMEDOUT, WSAECONNREFUSED
+from ws_testkit import wt_check, wt_check_eq, wt_finish, wt_pattern, wt_same
+
+# ---- pure parts
+wt_check_eq(ws_parse_ipv4("127.0.0.1"), 2130706433, "parse 127.0.0.1")
+wt_check_eq(ws_parse_ipv4("255.255.255.255"), 4294967295, "parse broadcast")
+wt_check_eq(ws_parse_ipv4("1.2.3"), -1, "parse short")
+wt_check_eq(ws_parse_ipv4("1.2.3.256"), -1, "parse >255")
+wt_check_eq(ws_parse_ipv4("1..3.4"), -1, "parse empty part")
+wt_check_eq(ws_parse_ipv4("a.b.c.d"), -1, "parse letters")
+wt_check(ws_ipv4_text(3232235777) == "192.168.1.1", "ipv4 text")
+sa: bytearray = ws_sockaddr_in(2130706433, 5037)
+wt_check(int(sa[0]) == 2 and int(sa[1]) == 0 and int(sa[2]) == 19 and int(sa[3]) == 173, "sockaddr family/port BE")
+wt_check(int(sa[4]) == 127 and int(sa[5]) == 0 and int(sa[6]) == 0 and int(sa[7]) == 1, "sockaddr addr network order")
+wt_check(ws_err_name(-10061) == "WSAECONNREFUSED", "err name refused")
+wt_check(ws_err_name(-10060) == "WSAETIMEDOUT", "err name timeout")
+wt_check(ws_err_name(-1) == "EOF", "err name eof")
+wt_check(ws_err_name(5) == "OK", "err name ok")
+e: WsError = ws_error(-10054)
+wt_check(e.code == 10054 and e.name == "WSAECONNRESET", "WsError value")
+
+# ---- startup and name resolution
+wt_check_eq(ws_init(), 0, "WSAStartup")
+wt_check_eq(ws_init(), 0, "WSAStartup twice")
+wt_check_eq(ws_resolve_ipv4("localhost"), 2130706433, "resolve localhost")
+wt_check_eq(ws_resolve_ipv4("10.1.2.3"), 167838211, "resolve literal")
+
+# ---- listen on an ephemeral port, connect, accept
+lfd: int = ws_listen(0)
+wt_check(lfd >= 0, "listen: " + ws_err_name(lfd))
+port: int = ws_local_port(lfd)
+wt_check(port > 0 and port < 65536, "ephemeral port " + str(port))
+
+none_yet: int = ws_accept(lfd, 50)
+wt_check_eq(none_yet, -WSAETIMEDOUT, "accept with nobody connecting times out")
+
+cfd: int = ws_connect("127.0.0.1", port, 2000)
+wt_check(cfd >= 0, "connect: " + ws_err_name(cfd))
+sfd: int = ws_accept(lfd, 2000)
+wt_check(sfd >= 0, "accept: " + ws_err_name(sfd))
+
+wt_check_eq(ws_set_nodelay(cfd, True), 0, "TCP_NODELAY set on client")
+wt_check_eq(ws_get_nodelay(cfd), 1, "TCP_NODELAY reads back 1")
+wt_check_eq(ws_set_nodelay(sfd, True), 0, "TCP_NODELAY set on server side")
+
+# ---- small echo, with odd offsets
+msg: bytearray = bytearray(37)
+wt_pattern(msg, 7)
+wt_check_eq(ws_send_all(cfd, msg, 3, 31, ws_deadline(2000)), 31, "send_all 31 bytes from offset 3")
+got: bytearray = bytearray(40)
+wt_check_eq(ws_recv_exact(sfd, got, 5, 31, ws_deadline(2000)), 31, "recv_exact 31 at offset 5")
+ok: bool = True
+i: int = 0
+while i < 31:
+    if got[5 + i] != msg[3 + i]:
+        ok = False
+    i += 1
+wt_check(ok, "echo bytes equal")
+wt_check(int(got[4]) == 0 and int(got[36]) == 0, "bytes outside the range untouched")
+
+# echo back
+wt_check_eq(ws_send_all(sfd, got, 5, 31, ws_deadline(2000)), 31, "echo back")
+back: bytearray = bytearray(31)
+wt_check_eq(ws_recv_exact(cfd, back, 0, 31, ws_deadline(2000)), 31, "client receives echo")
+wt_check(back[0] == msg[3] and back[30] == msg[33], "echo content")
+
+# ---- partial reads: 100 bytes sent, read 7 at a time with recv_some
+big: bytearray = bytearray(100)
+wt_pattern(big, 99)
+wt_check_eq(ws_send_all(cfd, big, 0, 100, ws_deadline(2000)), 100, "send 100")
+acc: bytearray = bytearray(100)
+have: int = 0
+pieces: int = 0
+while have < 100:
+    want: int = 7
+    if 100 - have < want:
+        want = 100 - have
+    r: int = ws_recv_some(sfd, acc, have, want, 2000)
+    if r <= 0:
+        wt_check(False, "partial read failed: " + ws_err_name(r))
+        have = 1000
+    else:
+        wt_check(r <= want, "recv_some respects cap")
+        have += r
+        pieces += 1
+wt_check(have == 100 and wt_same(acc, big, 100), "partial reads reassemble")
+wt_check(pieces >= 15, "at least 15 partial reads (" + str(pieces) + ")")
+
+# ---- recv timeout with no data
+t0: int = ws_now_ms()
+r2: int = ws_recv_some(sfd, acc, 0, 10, 150)
+t1: int = ws_now_ms()
+wt_check_eq(r2, -WSAETIMEDOUT, "recv_some with no data times out")
+wt_check(t1 - t0 >= 140 and t1 - t0 < 1500, "timeout took " + str(t1 - t0) + " ms")
+r3: int = ws_recv_some(sfd, acc, 0, 10, 0)
+wt_check_eq(r3, -WSAETIMEDOUT, "recv_some timeout 0 = one attempt")
+t2: int = ws_now_ms()
+r4: int = ws_recv_exact(sfd, acc, 0, 10, ws_deadline(120))
+t3: int = ws_now_ms()
+wt_check_eq(r4, -WSAETIMEDOUT, "recv_exact deadline passes")
+wt_check(t3 - t2 >= 110 and t3 - t2 < 1500, "recv_exact deadline took " + str(t3 - t2) + " ms")
+
+# ---- recv_exact partial then EOF: send 4 bytes, close write side
+wt_check_eq(ws_send_text(cfd, "abcd", ws_deadline(1000)), 4, "send_text")
+wt_check_eq(ws_shutdown(cfd, WS_SHUT_WR), 0, "shutdown(SD_SEND)")
+r5: int = ws_recv_exact(sfd, acc, 0, 10, ws_deadline(2000))
+wt_check_eq(r5, -WS_E_EOF, "recv_exact hits EOF")
+wt_check_eq(ws_last_count(), 4, "4 bytes arrived before EOF")
+wt_check(int(acc[0]) == 97 and int(acc[3]) == 100, "the 4 bytes are abcd")
+r6: int = ws_recv_some(sfd, acc, 0, 10, 1000)
+wt_check_eq(r6, 0, "recv_some after FIN returns 0")
+
+# ---- peer close (full close) detected by the other side
+wt_check_eq(ws_close(sfd), 0, "close server side")
+r7: int = ws_recv_some(cfd, acc, 0, 10, 2000)
+wt_check(r7 == 0 or r7 == -10054, "client sees close: " + str(r7) + " " + ws_err_name(r7))
+wt_check_eq(ws_close(cfd), 0, "close client")
+
+# ---- connect to a closed port: refused within the deadline
+dead_l: int = ws_listen(0)
+dead_port: int = ws_local_port(dead_l)
+ws_close(dead_l)
+t4: int = ws_now_ms()
+rf: int = ws_connect("127.0.0.1", dead_port, 5000)
+t5: int = ws_now_ms()
+wt_check_eq(rf, -WSAECONNREFUSED, "connect to closed port refused (" + ws_err_name(rf) + ")")
+wt_check(t5 - t4 < 5000, "refusal within deadline: " + str(t5 - t4) + " ms")
+print("refused after " + str(t5 - t4) + " ms")
+
+# connect timeout: a deadline shorter than the refusal takes
+t6: int = ws_now_ms()
+rt: int = ws_connect("127.0.0.1", dead_port, 100)
+t7: int = ws_now_ms()
+wt_check(rt == -WSAETIMEDOUT or rt == -WSAECONNREFUSED, "short connect deadline: " + ws_err_name(rt))
+wt_check(t7 - t6 < 1000, "short connect returns by its deadline: " + str(t7 - t6) + " ms")
+
+wt_check_eq(ws_close(lfd), 0, "close listener")
+ws_cleanup()
+wt_finish("test_basic")

@@ -1,0 +1,895 @@
+# tigr-winsock / ws_sock.tg
+#
+# Native TCP sockets for Tigr programs on Windows x64, written in Tigr over
+# the FFI (ws2_32.dll). Native builds only (`tigr build`): `tigr run` has no
+# `@extern` calls. IPv4 and TCP only. See README.md for the full API, the
+# error model and the structure layouts.
+#
+# Conventions
+#   - A socket is a plain `int` (the Winsock SOCKET handle). Every socket this
+#     module creates is in non-blocking mode; waiting is done with WSAPoll /
+#     select and an explicit timeout or deadline.
+#   - Results are `int`s: a value >= 0 is success (a byte count, a socket, a
+#     port), a value < 0 is an error whose code is `-r` (a WSA error number,
+#     or one of the small WS_E_* codes of this module). `ws_err_name(r)` gives
+#     its short name. A refused connection, a timeout, a reset or a closed
+#     peer are ordinary results; nothing here raises or traps for a network
+#     failure. (A bad buffer range is a caller bug and is returned as
+#     -WSAEFAULT, also without a trap.)
+#   - `timeout_ms` is relative (0 = one attempt, no wait; < 0 = wait forever).
+#     `deadline_ms` is absolute on the `ws_now_ms()` clock (< 0 = no deadline);
+#     make one with `ws_deadline(timeout_ms)`.
+#   - Buffers are `bytearray` (`list[u8]`). `off`/`n` select the byte range;
+#     the range must lie inside the buffer.
+#
+# All top-level names of a Tigr program share one namespace and an `@extern`
+# function carries the C symbol's name, so a program that also declares one
+# of the Winsock / kernel32 functions below must use the same signature.
+
+import mem
+import time
+
+# ------------------------------------------------------------ constants ---
+
+WS_AF_INET: int = 2
+WS_SOCK_STREAM: int = 1
+WS_IPPROTO_TCP: int = 6
+WS_SOL_SOCKET: int = 65535          # 0xFFFF
+WS_SO_ERROR: int = 4103             # 0x1007
+WS_TCP_NODELAY: int = 1
+WS_FIONBIO: int = 2147772030        # 0x8004667E, passed as the 32 bits of a C `long`
+WS_INVALID_SOCKET: int = -1         # ~0 as a 64-bit SOCKET
+
+WS_SHUT_RD: int = 0
+WS_SHUT_WR: int = 1
+WS_SHUT_BOTH: int = 2
+
+# WSAPOLLFD event bits (winsock2.h)
+WS_POLLRDNORM: int = 256            # 0x0100
+WS_POLLRDBAND: int = 512            # 0x0200
+WS_POLLIN: int = 768                # RDNORM | RDBAND
+WS_POLLWRNORM: int = 16             # 0x0010 (= POLLOUT)
+WS_POLLERR: int = 1
+WS_POLLHUP: int = 2
+WS_POLLNVAL: int = 4
+
+# Interest flags of WsPoller.add / set.
+WS_WANT_READ: int = 1
+WS_WANT_WRITE: int = 2
+
+# WSA error numbers used by this module (winerror.h).
+WSAEINTR: int = 10004
+WSAEACCES: int = 10013
+WSAEFAULT: int = 10014
+WSAEINVAL: int = 10022
+WSAEMFILE: int = 10024
+WSAEWOULDBLOCK: int = 10035
+WSAEINPROGRESS: int = 10036
+WSAEALREADY: int = 10037
+WSAENOTSOCK: int = 10038
+WSAEMSGSIZE: int = 10040
+WSAEADDRINUSE: int = 10048
+WSAEADDRNOTAVAIL: int = 10049
+WSAENETDOWN: int = 10050
+WSAENETUNREACH: int = 10051
+WSAENETRESET: int = 10052
+WSAECONNABORTED: int = 10053
+WSAECONNRESET: int = 10054
+WSAENOBUFS: int = 10055
+WSAEISCONN: int = 10056
+WSAENOTCONN: int = 10057
+WSAESHUTDOWN: int = 10058
+WSAETIMEDOUT: int = 10060
+WSAECONNREFUSED: int = 10061
+WSAEHOSTUNREACH: int = 10065
+WSASYSNOTREADY: int = 10091
+WSAVERNOTSUPPORTED: int = 10092
+WSANOTINITIALISED: int = 10093
+WSAHOST_NOT_FOUND: int = 11001
+WSATRY_AGAIN: int = 11002
+WSANO_DATA: int = 11004
+
+# Codes of this module (never produced by Winsock).
+WS_E_EOF: int = 1                   # recv_exact: the peer closed before n bytes arrived
+WS_E_BADADDR: int = 2               # an address text that is neither IPv4 dotted-quad nor a resolvable name
+
+# Structure sizes (x64). Offsets are documented where each is filled.
+_WS_WSADATA_SIZE: int = 408         # WSADATA on x64; 512 allocated for slack
+_WS_SOCKADDR_IN_SIZE: int = 16
+_WS_POLLFD_SIZE: int = 16
+_WS_FD_SET_SIZE: int = 520          # u32 fd_count, 4 pad, SOCKET fd_array[64]
+
+# ------------------------------------------------------------- ws2_32 ---
+# Prototypes from winsock2.h / ws2tcpip.h. SOCKET is UINT_PTR (64-bit, `int`);
+# C `int` and `long` are 32-bit (`i32`); u_long is 32-bit (`u32`); WORD `u16`.
+
+@extern("C", dll="ws2_32.dll")
+def WSAStartup(version: u16, data: list[u8]) -> i32:        # int WSAStartup(WORD, LPWSADATA)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSACleanup() -> i32:                                     # int WSACleanup(void)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSAGetLastError() -> i32:                                # int WSAGetLastError(void)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def socket(af: i32, kind: i32, protocol: i32) -> int:        # SOCKET socket(int, int, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def closesocket(s: int) -> i32:                              # int closesocket(SOCKET)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def connect(s: int, name: list[u8], namelen: i32) -> i32:    # int connect(SOCKET, const sockaddr*, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def bind(s: int, name: list[u8], namelen: i32) -> i32:       # int bind(SOCKET, const sockaddr*, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def listen(s: int, backlog: i32) -> i32:                     # int listen(SOCKET, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def accept(s: int, addr: int, addrlen: int) -> int:          # SOCKET accept(SOCKET, sockaddr*, int*); both NULL here
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def getsockname(s: int, name: list[u8], namelen: list[i32]) -> i32:   # int getsockname(SOCKET, sockaddr*, int*)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def send(s: int, buf: list[u8], n: i32, flags: i32) -> i32:  # int send(SOCKET, const char*, int, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def recv(s: int, buf: list[u8], n: i32, flags: i32) -> i32:  # int recv(SOCKET, char*, int, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def ioctlsocket(s: int, cmd: u32, argp: list[u32]) -> i32:   # int ioctlsocket(SOCKET, long, u_long*)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def setsockopt(s: int, level: i32, optname: i32, optval: list[u8], optlen: i32) -> i32:
+    pass                                                     # int setsockopt(SOCKET, int, int, const char*, int)
+
+@extern("C", dll="ws2_32.dll")
+def getsockopt(s: int, level: i32, optname: i32, optval: list[u8], optlen: list[i32]) -> i32:
+    pass                                                     # int getsockopt(SOCKET, int, int, char*, int*)
+
+@extern("C", dll="ws2_32.dll")
+def shutdown(s: int, how: i32) -> i32:                       # int shutdown(SOCKET, int)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSAPoll(fds: list[u8], nfds: u32, timeout: i32) -> i32:  # int WSAPoll(LPWSAPOLLFD, ULONG, INT)
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def select(nfds: i32, readfds: list[u8], writefds: list[u8], exceptfds: list[u8], timeout: list[i32]) -> i32:
+    pass                                                     # int select(int, fd_set*, fd_set*, fd_set*, const timeval*)
+
+@extern("C", dll="ws2_32.dll")
+def getaddrinfo(node: list[u8], service: int, hints: list[u8], res: list[int]) -> i32:
+    pass                                                     # INT getaddrinfo(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*)
+
+@extern("C", dll="ws2_32.dll")
+def freeaddrinfo(ai: int) -> None:                           # VOID freeaddrinfo(PADDRINFOA)
+    pass
+
+
+# -------------------------------------------------------------- state ---
+
+_ws_started: int = 0          # 1 after a successful WSAStartup
+_ws_done: int = 0             # bytes moved by the last send_all / recv_exact, also on failure
+
+# -------------------------------------------------------------- clock ---
+
+def ws_now_ms() -> int:
+    """Monotonic milliseconds (	ime.monotonic, which counts from process
+    start in native builds). Only differences and comparisons are meaningful."""
+    return int(time.monotonic() * 1000.0)
+def ws_deadline(timeout_ms: int) -> int:
+    """Absolute deadline `timeout_ms` from now; a negative timeout gives -1
+    (no deadline)."""
+    if timeout_ms < 0:
+        return -1
+    return ws_now_ms() + timeout_ms
+
+def ws_remaining(deadline_ms: int) -> int:
+    """Milliseconds left until `deadline_ms` (0 when passed, -1 for none)."""
+    if deadline_ms < 0:
+        return -1
+    left: int = deadline_ms - ws_now_ms()
+    if left < 0:
+        return 0
+    return left
+
+# ------------------------------------------------------------- errors ---
+
+def ws_err_name(r: int) -> str:
+    """Short name of a result: "OK" for r >= 0, else the WSA constant name
+    (or WS_E_* name) of the code -r."""
+    if r >= 0:
+        return "OK"
+    c: int = -r
+    if c == WS_E_EOF:
+        return "EOF"
+    if c == WS_E_BADADDR:
+        return "BADADDR"
+    if c == WSAEINTR:
+        return "WSAEINTR"
+    if c == WSAEACCES:
+        return "WSAEACCES"
+    if c == WSAEFAULT:
+        return "WSAEFAULT"
+    if c == WSAEINVAL:
+        return "WSAEINVAL"
+    if c == WSAEMFILE:
+        return "WSAEMFILE"
+    if c == WSAEWOULDBLOCK:
+        return "WSAEWOULDBLOCK"
+    if c == WSAEINPROGRESS:
+        return "WSAEINPROGRESS"
+    if c == WSAEALREADY:
+        return "WSAEALREADY"
+    if c == WSAENOTSOCK:
+        return "WSAENOTSOCK"
+    if c == WSAEMSGSIZE:
+        return "WSAEMSGSIZE"
+    if c == WSAEADDRINUSE:
+        return "WSAEADDRINUSE"
+    if c == WSAEADDRNOTAVAIL:
+        return "WSAEADDRNOTAVAIL"
+    if c == WSAENETDOWN:
+        return "WSAENETDOWN"
+    if c == WSAENETUNREACH:
+        return "WSAENETUNREACH"
+    if c == WSAENETRESET:
+        return "WSAENETRESET"
+    if c == WSAECONNABORTED:
+        return "WSAECONNABORTED"
+    if c == WSAECONNRESET:
+        return "WSAECONNRESET"
+    if c == WSAENOBUFS:
+        return "WSAENOBUFS"
+    if c == WSAEISCONN:
+        return "WSAEISCONN"
+    if c == WSAENOTCONN:
+        return "WSAENOTCONN"
+    if c == WSAESHUTDOWN:
+        return "WSAESHUTDOWN"
+    if c == WSAETIMEDOUT:
+        return "WSAETIMEDOUT"
+    if c == WSAECONNREFUSED:
+        return "WSAECONNREFUSED"
+    if c == WSAEHOSTUNREACH:
+        return "WSAEHOSTUNREACH"
+    if c == WSASYSNOTREADY:
+        return "WSASYSNOTREADY"
+    if c == WSAVERNOTSUPPORTED:
+        return "WSAVERNOTSUPPORTED"
+    if c == WSANOTINITIALISED:
+        return "WSANOTINITIALISED"
+    if c == WSAHOST_NOT_FOUND:
+        return "WSAHOST_NOT_FOUND"
+    if c == WSATRY_AGAIN:
+        return "WSATRY_AGAIN"
+    if c == WSANO_DATA:
+        return "WSANO_DATA"
+    return "WSA" + str(c)
+
+class WsError:
+    """An error result as a value: `code` (positive WSA or WS_E_* number) and
+    its short `name`. Built by `ws_error(r)` from any result r < 0."""
+    code: int
+    name: str
+
+    def __init__(self, code: int, name: str) -> None:
+        self.code = code
+        self.name = name
+
+def ws_error(r: int) -> WsError:
+    nm: str = ws_err_name(r)
+    if r >= 0:
+        return WsError(0, nm)
+    return WsError(-r, nm)
+
+def ws_is_timeout(r: int) -> bool:
+    return r == -WSAETIMEDOUT
+
+def _ws_last() -> int:
+    """-(WSAGetLastError()), never 0 (a failed call always reports an error)."""
+    e: int = int(WSAGetLastError())
+    if e == 0:
+        return -WSAEINVAL
+    return -e
+
+# ------------------------------------------------------- start / stop ---
+
+def ws_init() -> int:
+    """WSAStartup(2.2) once per process. 0 or -code. Called by every function
+    that creates a socket, so calling it yourself is optional."""
+    global _ws_started
+    if _ws_started == 1:
+        return 0
+    # WSADATA (x64, 408 bytes): wVersion u16 @0, wHighVersion u16 @2,
+    # iMaxSockets u16 @4, iMaxUdpDg u16 @6, lpVendorInfo ptr @8,
+    # szDescription char[257] @16, szSystemStatus char[129] @273, pad to 408.
+    data: bytearray = bytearray(512)
+    rc: int = int(WSAStartup(u16(514), data))      # MAKEWORD(2, 2) = 0x0202
+    if rc != 0:
+        return -rc                                  # WSAStartup returns the error directly
+    if data.read_u16_le(0) != 514:
+        WSACleanup()
+        return -WSAVERNOTSUPPORTED
+    _ws_started = 1
+    return 0
+
+def ws_cleanup() -> None:
+    """WSACleanup, if ws_init succeeded. Close your sockets first."""
+    global _ws_started
+    if _ws_started == 1:
+        WSACleanup()
+        _ws_started = 0
+
+# ---------------------------------------------------------- addresses ---
+
+def ws_parse_ipv4(text: str) -> int:
+    """Dotted-quad text -> the address as an int a<<24|b<<16|c<<8|d, or -1."""
+    parts: list[int] = []
+    cur: int = 0
+    digits: int = 0
+    i: int = 0
+    n: int = len(text)
+    while i < n:
+        ch: int = ord(text[i])
+        if ch >= 48 and ch <= 57:
+            cur = cur * 10 + (ch - 48)
+            digits += 1
+            if digits > 3 or cur > 255:
+                return -1
+        elif ch == 46:
+            if digits == 0:
+                return -1
+            parts.append(cur)
+            cur = 0
+            digits = 0
+        else:
+            return -1
+        i += 1
+    if digits == 0:
+        return -1
+    parts.append(cur)
+    if len(parts) != 4:
+        return -1
+    return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+
+def ws_ipv4_text(addr: int) -> str:
+    return str((addr >> 24) & 255) + "." + str((addr >> 16) & 255) + "." + str((addr >> 8) & 255) + "." + str(addr & 255)
+
+def ws_resolve_ipv4(host: str) -> int:
+    """IPv4 literal, "localhost" (127.0.0.1), or a name through getaddrinfo
+    (AF_INET, first result). The address as an int, or -code."""
+    if host == "localhost":
+        return 2130706433                           # 127.0.0.1
+    lit: int = ws_parse_ipv4(host)
+    if lit >= 0:
+        return lit
+    if len(host) == 0:
+        return -WS_E_BADADDR
+    st: int = ws_init()
+    if st < 0:
+        return st
+    # ADDRINFOA (x64, 48 bytes): ai_flags i32 @0, ai_family i32 @4,
+    # ai_socktype i32 @8, ai_protocol i32 @12, ai_addrlen size_t @16,
+    # ai_canonname ptr @24, ai_addr ptr @32, ai_next ptr @40.
+    hints: bytearray = bytearray(48)
+    hints.write_i32_le(4, WS_AF_INET)
+    hints.write_i32_le(8, WS_SOCK_STREAM)
+    hints.write_i32_le(12, WS_IPPROTO_TCP)
+    node: list[u8] = host.encode_utf8z()
+    res: list[int] = [0]
+    rc: int = int(getaddrinfo(node, 0, hints, res))
+    if rc != 0:
+        return -rc
+    ai: int = res[0]
+    out: int = -WSAHOST_NOT_FOUND
+    while ai != 0:
+        fam: int = mem.read_i32(ai + 4)
+        sa: int = mem.read_u64(ai + 32)
+        if fam == WS_AF_INET and sa != 0:
+            out = (mem.read_u8(sa + 4) << 24) | (mem.read_u8(sa + 5) << 16) | (mem.read_u8(sa + 6) << 8) | mem.read_u8(sa + 7)
+            ai = 0
+        else:
+            ai = mem.read_u64(ai + 40)
+    freeaddrinfo(res[0])
+    return out
+
+def ws_sockaddr_in(addr: int, port: int) -> bytearray:
+    """sockaddr_in (16 bytes): sin_family u16 LE @0 (AF_INET = 2),
+    sin_port u16 BE @2, sin_addr 4 bytes in network order @4, sin_zero[8] @8."""
+    sa: bytearray = bytearray(16)
+    sa.write_u16_le(0, WS_AF_INET)
+    sa.write_u16_be(2, port & 65535)
+    sa.write_u32_be(4, addr & 4294967295)
+    return sa
+
+# ------------------------------------------------------ socket basics ---
+
+def ws_set_nonblocking(fd: int, on: bool) -> int:
+    """ioctlsocket(FIONBIO). 0 or -code."""
+    arg: list[u32] = [u32(0)]
+    if on:
+        arg[0] = u32(1)
+    rc: int = int(ioctlsocket(fd, u32(WS_FIONBIO), arg))
+    if rc != 0:
+        return _ws_last()
+    return 0
+
+def ws_set_nodelay(fd: int, on: bool) -> int:
+    """setsockopt(IPPROTO_TCP, TCP_NODELAY) with a 4-byte BOOL. 0 or -code."""
+    v: bytearray = bytearray(4)
+    if on:
+        v.write_i32_le(0, 1)
+    rc: int = int(setsockopt(fd, i32(WS_IPPROTO_TCP), i32(WS_TCP_NODELAY), v, i32(4)))
+    if rc != 0:
+        return _ws_last()
+    return 0
+
+def ws_get_nodelay(fd: int) -> int:
+    """1 or 0, or -code."""
+    v: bytearray = bytearray(4)
+    ln: list[i32] = [i32(4)]
+    rc: int = int(getsockopt(fd, i32(WS_IPPROTO_TCP), i32(WS_TCP_NODELAY), v, ln))
+    if rc != 0:
+        return _ws_last()
+    if int(v[0]) != 0:
+        return 1
+    return 0
+
+def ws_so_error(fd: int) -> int:
+    """getsockopt(SOL_SOCKET, SO_ERROR): the pending error code (0 = none),
+    or -code if the query itself fails."""
+    v: bytearray = bytearray(4)
+    ln: list[i32] = [i32(4)]
+    rc: int = int(getsockopt(fd, i32(WS_SOL_SOCKET), i32(WS_SO_ERROR), v, ln))
+    if rc != 0:
+        return _ws_last()
+    return v.read_i32_le(0)
+
+def ws_close(fd: int) -> int:
+    """closesocket. 0 or -code. Closing a socket twice is a caller bug
+    (the handle may have been reused)."""
+    if fd < 0:
+        return 0
+    rc: int = int(closesocket(fd))
+    if rc != 0:
+        return _ws_last()
+    return 0
+
+def ws_shutdown(fd: int, how: int) -> int:
+    """shutdown(WS_SHUT_RD / WS_SHUT_WR / WS_SHUT_BOTH). 0 or -code.
+    WS_SHUT_WR sends FIN: the peer's recv then returns 0."""
+    rc: int = int(shutdown(fd, i32(how)))
+    if rc != 0:
+        return _ws_last()
+    return 0
+
+def _ws_new_tcp() -> int:
+    st: int = ws_init()
+    if st < 0:
+        return st
+    fd: int = socket(i32(WS_AF_INET), i32(WS_SOCK_STREAM), i32(WS_IPPROTO_TCP))
+    if fd == WS_INVALID_SOCKET:
+        return _ws_last()
+    nb: int = ws_set_nonblocking(fd, True)
+    if nb < 0:
+        closesocket(fd)
+        return nb
+    return fd
+
+# ----------------------------------------------------- waiting on one ---
+
+def _ws_clamp_timeout(timeout_ms: int) -> int:
+    if timeout_ms < 0:
+        return -1
+    if timeout_ms > 2147483647:
+        return 2147483647
+    return timeout_ms
+
+def ws_wait(fd: int, events: int, timeout_ms: int) -> int:
+    """WSAPoll on one socket for `events` (WS_POLLIN / WS_POLLWRNORM).
+    The returned revents (> 0; may include WS_POLLERR / WS_POLLHUP), 0 on
+    timeout, or -code."""
+    # WSAPOLLFD (16 bytes): fd SOCKET @0, events i16 @8, revents i16 @10, pad @12.
+    p: bytearray = bytearray(16)
+    p.write_u64_le(0, fd)
+    p.write_i16_le(8, events)
+    rc: int = int(WSAPoll(p, u32(1), i32(_ws_clamp_timeout(timeout_ms))))
+    if rc < 0:
+        return _ws_last()
+    if rc == 0:
+        return 0
+    rev: int = p.read_u16_le(10)
+    if (rev & WS_POLLNVAL) != 0:
+        return -WSAENOTSOCK
+    return rev
+
+# ------------------------------------------------------------- client ---
+
+def _ws_fdset_one(fd: int) -> bytearray:
+    # fd_set (x64, 520 bytes): fd_count u32 @0, 4 bytes pad, SOCKET fd_array[64] @8.
+    s: bytearray = bytearray(520)
+    s.write_u32_le(0, 1)
+    s.write_u64_le(8, fd)
+    return s
+
+def ws_connect(host: str, port: int, timeout_ms: int) -> int:
+    """Non-blocking TCP connect with a timeout. The connected socket
+    (non-blocking) or -code: -WSAECONNREFUSED, -WSAETIMEDOUT, ... The socket
+    is closed on failure. Note: on Windows a connect to a closed port is
+    retried by the stack after RST, so a refusal takes about 2 s on loopback."""
+    if port < 1 or port > 65535:
+        return -WSAEINVAL
+    addr: int = ws_resolve_ipv4(host)
+    if addr < 0:
+        return addr
+    dl: int = ws_deadline(timeout_ms)
+    fd: int = _ws_new_tcp()
+    if fd < 0:
+        return fd
+    sa: bytearray = ws_sockaddr_in(addr, port)
+    rc: int = int(connect(fd, sa, i32(16)))
+    if rc == 0:
+        return fd
+    err: int = _ws_last()
+    if err != -WSAEWOULDBLOCK:
+        closesocket(fd)
+        return err
+    # select: writable = connected, exceptfds = failed (Windows reports a
+    # failed non-blocking connect only in exceptfds).
+    while True:
+        left: int = ws_remaining(dl)
+        wset: bytearray = _ws_fdset_one(fd)
+        eset: bytearray = _ws_fdset_one(fd)
+        tv: list[i32] = [i32(0), i32(0)]                 # timeval: tv_sec i32, tv_usec i32
+        n: int = 0
+        if left >= 0:
+            tv[0] = i32(left // 1000)
+            tv[1] = i32((left % 1000) * 1000)
+            n = int(select(i32(0), 0, wset, eset, tv))
+        else:
+            n = int(select(i32(0), 0, wset, eset, 0))
+        if n < 0:
+            e2: int = _ws_last()
+            closesocket(fd)
+            return e2
+        if n == 0:
+            if left == 0 or ws_remaining(dl) == 0:
+                closesocket(fd)
+                return -WSAETIMEDOUT
+        else:
+            if eset.read_u32_le(0) != 0:
+                se: int = ws_so_error(fd)
+                closesocket(fd)
+                if se > 0:
+                    return -se
+                if se < 0:
+                    return se
+                return -WSAECONNREFUSED
+            if wset.read_u32_le(0) != 0:
+                return fd
+    return -WSAEINVAL
+
+# ------------------------------------------------------------- server ---
+
+def ws_listen_on(host: str, port: int, backlog: int) -> int:
+    """Bind host:port (port 0 = ephemeral) and listen. The listening
+    socket (non-blocking) or -code."""
+    addr: int = ws_resolve_ipv4(host)
+    if addr < 0:
+        return addr
+    if port < 0 or port > 65535:
+        return -WSAEINVAL
+    fd: int = _ws_new_tcp()
+    if fd < 0:
+        return fd
+    sa: bytearray = ws_sockaddr_in(addr, port)
+    if int(bind(fd, sa, i32(16))) != 0:
+        e: int = _ws_last()
+        closesocket(fd)
+        return e
+    if int(listen(fd, i32(backlog))) != 0:
+        e2: int = _ws_last()
+        closesocket(fd)
+        return e2
+    return fd
+
+def ws_listen(port: int) -> int:
+    """Listen on 127.0.0.1:port (loopback only; port 0 = ephemeral),
+    backlog SOMAXCONN-ish (128). Use ws_listen_on for another interface."""
+    return ws_listen_on("127.0.0.1", port, 128)
+
+def ws_local_port(fd: int) -> int:
+    """getsockname: the bound local port, or -code."""
+    sa: bytearray = bytearray(16)
+    ln: list[i32] = [i32(16)]
+    if int(getsockname(fd, sa, ln)) != 0:
+        return _ws_last()
+    return sa.read_u16_be(2)
+
+def ws_accept(lfd: int, timeout_ms: int) -> int:
+    """Wait up to timeout_ms for a connection on a listening socket. The new
+    socket (non-blocking) or -code (-WSAETIMEDOUT when none came)."""
+    dl: int = ws_deadline(timeout_ms)
+    while True:
+        fd: int = accept(lfd, 0, 0)
+        if fd != WS_INVALID_SOCKET:
+            nb: int = ws_set_nonblocking(fd, True)
+            if nb < 0:
+                closesocket(fd)
+                return nb
+            return fd
+        err: int = _ws_last()
+        if err != -WSAEWOULDBLOCK:
+            return err
+        left: int = ws_remaining(dl)
+        if left == 0:
+            return -WSAETIMEDOUT
+        w: int = ws_wait(lfd, WS_POLLIN, left)
+        if w < 0:
+            return w
+        if w == 0:
+            return -WSAETIMEDOUT
+    return -WSAEINVAL
+
+# ---------------------------------------------------------------- I/O ---
+
+def _ws_range_ok(buf: bytearray, off: int, n: int) -> bool:
+    return off >= 0 and off <= len(buf) and n >= 0 and n <= len(buf) - off and n <= 2147483647
+
+def ws_send_some(fd: int, buf: bytearray, off: int, n: int) -> int:
+    """One non-blocking send of buf[off:off+n]. Bytes accepted (0 when the
+    send buffer is full, i.e. would block), or -code."""
+    if not _ws_range_ok(buf, off, n):
+        return -WSAEFAULT
+    if n == 0:
+        return 0
+    chunk: bytearray = bytearray(n)
+    for i in range(n):
+        chunk[i] = buf[off + i]
+    r: int = int(send(fd, chunk, i32(n), i32(0)))
+    if r >= 0:
+        return r
+    e: int = _ws_last()
+    if e == -WSAEWOULDBLOCK:
+        return 0
+    return e
+
+def ws_recv_some(fd: int, buf: bytearray, off: int, cap: int, timeout_ms: int) -> int:
+    """Receive at most `cap` bytes into buf[off:], waiting up to timeout_ms
+    for the first byte. Bytes received (> 0), 0 when the peer closed its
+    side (orderly FIN), -WSAETIMEDOUT when nothing arrived in time
+    (timeout_ms 0 = no wait), or -code."""
+    if not _ws_range_ok(buf, off, cap):
+        return -WSAEFAULT
+    if cap == 0:
+        return -WSAEINVAL
+    dl: int = ws_deadline(timeout_ms)
+    chunk: bytearray = bytearray(cap)
+    while True:
+        r: int = int(recv(fd, chunk, i32(cap), i32(0)))
+        if r >= 0:
+            for i in range(r):
+                buf[off + i] = chunk[i]
+            return r
+        e: int = _ws_last()
+        if e != -WSAEWOULDBLOCK:
+            return e
+        left: int = ws_remaining(dl)
+        if left == 0:
+            return -WSAETIMEDOUT
+        w: int = ws_wait(fd, WS_POLLIN, left)
+        if w < 0:
+            return w
+        if w == 0:
+            return -WSAETIMEDOUT
+    return -WSAEINVAL
+
+def ws_send_all(fd: int, buf: bytearray, off: int, n: int, deadline_ms: int) -> int:
+    """Send all of buf[off:off+n] before the absolute deadline. n, or -code
+    (-WSAETIMEDOUT at the deadline). `ws_last_count()` tells how many bytes
+    went out, also after a failure."""
+    global _ws_done
+    _ws_done = 0
+    if not _ws_range_ok(buf, off, n):
+        return -WSAEFAULT
+    while _ws_done < n:
+        r: int = ws_send_some(fd, buf, off + _ws_done, n - _ws_done)
+        if r < 0:
+            return r
+        if r > 0:
+            _ws_done = _ws_done + r
+        else:
+            left: int = ws_remaining(deadline_ms)
+            if left == 0:
+                return -WSAETIMEDOUT
+            w: int = ws_wait(fd, WS_POLLWRNORM, left)
+            if w < 0:
+                return w
+            if w == 0:
+                return -WSAETIMEDOUT
+    return n
+
+def ws_recv_exact(fd: int, buf: bytearray, off: int, n: int, deadline_ms: int) -> int:
+    """Receive exactly n bytes into buf[off:off+n] before the absolute
+    deadline. n, or -WS_E_EOF (peer closed first), -WSAETIMEDOUT, -code.
+    `ws_last_count()` tells how many bytes arrived, also after a failure."""
+    global _ws_done
+    _ws_done = 0
+    if not _ws_range_ok(buf, off, n):
+        return -WSAEFAULT
+    while _ws_done < n:
+        left: int = ws_remaining(deadline_ms)
+        r: int = ws_recv_some(fd, buf, off + _ws_done, n - _ws_done, left)
+        if r < 0:
+            return r
+        if r == 0:
+            return -WS_E_EOF
+        _ws_done = _ws_done + r
+    return n
+
+def ws_last_count() -> int:
+    """Bytes moved by the most recent ws_send_all / ws_recv_exact."""
+    return _ws_done
+
+def ws_send_text(fd: int, text: str, deadline_ms: int) -> int:
+    """send_all of the UTF-8 bytes of `text` (no terminator). Bytes sent or -code."""
+    z: list[u8] = text.encode_utf8z()
+    n: int = len(z) - 1
+    return ws_send_all(fd, z, 0, n, deadline_ms)
+
+# ------------------------------------------------------------- poller ---
+
+# The WSAPOLLFD array is a list field of WsPoller. The buffer helpers
+# (resize / read_* / write_*) called directly on a list *field* stop the
+# compiler with an internal error (repros/field_bytebuf_accessor.tg), and a
+# list field cannot be an @extern argument, so every access goes through
+# these functions, which take the list as a parameter.
+def _ws_poll_call(raw: bytearray, count: int, timeout_ms: int) -> int:
+    return int(WSAPoll(raw, u32(count), i32(timeout_ms)))
+
+def _ws_pfd_grow(raw: bytearray, n: int) -> None:
+    if len(raw) < n * 16:
+        raw.resize(n * 16)
+
+def _ws_pfd_put(raw: bytearray, k: int, fd: int, events: int) -> None:
+    raw.write_u64_le(k * 16, fd)
+    raw.write_i16_le(k * 16 + 8, events)
+    raw.write_i16_le(k * 16 + 10, 0)
+    raw.write_u32_le(k * 16 + 12, 0)
+
+def _ws_pfd_revents(raw: bytearray, k: int) -> int:
+    return raw.read_u16_le(k * 16 + 10)
+
+class WsPoller:
+    """Readiness over many sockets with one WSAPoll call.
+
+        p = WsPoller()
+        p.add(fd, WS_WANT_READ)               # or WS_WANT_READ | WS_WANT_WRITE
+        n = p.wait(timeout_ms)                # ready count, 0 on timeout, -code
+        for fd in p.readable: ...             # data, a pending accept, or EOF/reset
+        for fd in p.writable: ...
+        for fd in p.errored: ...              # POLLERR / POLLHUP / POLLNVAL
+
+    `fds[i]`/`want[i]` are the registered sockets and their interest flags.
+    `raw` is the WSAPOLLFD array, rebuilt by wait(): entry i at 16*i holds
+    fd u64 @0, events i16 @8, revents i16 @10. A socket with POLLHUP or
+    POLLERR is also put in `readable` when read interest is set, so a reader
+    sees the EOF / error from its recv."""
+    fds: list[int]
+    want: list[int]
+    raw: list[u8]
+    readable: list[int]
+    writable: list[int]
+    errored: list[int]
+
+    def __init__(self) -> None:
+        self.fds = []
+        self.want = []
+        self.raw = []
+        self.readable = []
+        self.writable = []
+        self.errored = []
+
+    def count(self) -> int:
+        return len(self.fds)
+
+    def index_of(self, fd: int) -> int:
+        i: int = 0
+        while i < len(self.fds):
+            if self.fds[i] == fd:
+                return i
+            i += 1
+        return -1
+
+    def add(self, fd: int, flags: int) -> None:
+        """Register fd (or change its flags if registered)."""
+        i: int = self.index_of(fd)
+        if i >= 0:
+            self.want[i] = flags
+            return
+        self.fds.append(fd)
+        self.want.append(flags)
+
+    def set(self, fd: int, flags: int) -> None:
+        self.add(fd, flags)
+
+    def remove(self, fd: int) -> None:
+        i: int = self.index_of(fd)
+        if i < 0:
+            return
+        last: int = len(self.fds) - 1
+        self.fds[i] = self.fds[last]
+        self.want[i] = self.want[last]
+        self.fds.pop()
+        self.want.pop()
+
+    def wait(self, timeout_ms: int) -> int:
+        """Poll every registered socket with flags != 0. Fills readable /
+        writable / errored; the number of sockets with any event, 0 on
+        timeout, or -code. With nothing to poll it returns 0 at once."""
+        self.readable = []
+        self.writable = []
+        self.errored = []
+        idx: list[int] = []
+        i: int = 0
+        while i < len(self.fds):
+            if self.want[i] != 0:
+                idx.append(i)
+            i += 1
+        m: int = len(idx)
+        if m == 0:
+            return 0
+        _ws_pfd_grow(self.raw, m)
+
+        k: int = 0
+        while k < m:
+            j: int = idx[k]
+            ev: int = 0
+            if (self.want[j] & WS_WANT_READ) != 0:
+                ev = ev | WS_POLLIN
+            if (self.want[j] & WS_WANT_WRITE) != 0:
+                ev = ev | WS_POLLWRNORM
+            fdv: int = self.fds[j]
+            _ws_pfd_put(self.raw, k, fdv, ev)
+
+            k += 1
+        tmo: int = _ws_clamp_timeout(timeout_ms)
+        rc: int = _ws_poll_call(self.raw, m, tmo)
+        if rc < 0:
+            return _ws_last()
+        if rc == 0:
+            return 0
+        k = 0
+        while k < m:
+            j2: int = idx[k]
+            rev: int = _ws_pfd_revents(self.raw, k)
+            fd2: int = self.fds[j2]
+            if rev != 0:
+                bad: bool = (rev & (WS_POLLERR | WS_POLLHUP | WS_POLLNVAL)) != 0
+                if (rev & WS_POLLIN) != 0 or (bad and (self.want[j2] & WS_WANT_READ) != 0):
+                    self.readable.append(fd2)
+                if (rev & WS_POLLWRNORM) != 0:
+                    self.writable.append(fd2)
+                if bad:
+                    self.errored.append(fd2)
+            k += 1
+        return rc

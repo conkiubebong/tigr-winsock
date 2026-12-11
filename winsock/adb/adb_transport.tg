@@ -1,0 +1,200 @@
+# tigr-winsock / adb_transport.tg
+#
+# The adb host "smart socket" protocol (desktop -> adb server, see
+# VIDEO_PIPELINE_STUDY.md 2.1) over real sockets: ws_sock for the bytes,
+# tigr-adb's hostproto.tg for the framing (request = 4 lowercase hex digits
+# of the length + the command; reply = "OKAY" or "FAIL", host queries then
+# carry 4 hex digits + text). Every read and write has a deadline; failures
+# are results (see ws_sock's error model), never traps.
+#
+#   fd = adb_connect(5037, 5000)                    # TCP_NODELAY set
+#   rep = adb_host_query(fd, "host:version", ws_deadline(3000))
+#   if rep.rc >= 0 and rep.okay: v = adb_version_of(rep.text)
+#
+# One connection serves one host query (the adb server closes it after the
+# reply). For a device service the sequence is adb_request(fd,
+# "host:transport-id:<id>") then adb_request(fd, "<service>"); after the
+# second OKAY the socket is a raw byte stream (ws_recv_some / ws_send_all).
+#
+# Also here: adb_tcp_listening(port), a check of the system's TCP listener
+# table (GetExtendedTcpTable, iphlpapi) that sends nothing anywhere.
+
+import mem
+from ws_sock import ws_connect, ws_set_nodelay, ws_close, ws_send_text, ws_recv_exact, ws_err_name, ws_init, WSAEINVAL
+from hostproto import host_request_frame, is_okay_status, is_fail_status, hex4_len_of, adb_version_of
+
+ADB_E_PROTOCOL: int = 3     # the server answered something that is not the protocol
+ADB_E_FAIL: int = 4         # the server answered FAIL (message in AdbReply.text)
+
+class AdbReply:
+    """rc >= 0: the exchange worked; okay tells OKAY from FAIL and text is
+    the payload (host query) or the FAIL message. rc < 0: a transport error
+    code in ws_sock's convention (-WSAETIMEDOUT, -WS_E_EOF, -ADB_E_PROTOCOL...)."""
+    rc: int
+    okay: bool
+    text: str
+
+    def __init__(self, rc: int, okay: bool, text: str) -> None:
+        self.rc = rc
+        self.okay = okay
+        self.text = text
+
+def adb_err_name(r: int) -> str:
+    if r == -ADB_E_PROTOCOL:
+        return "ADB_PROTOCOL"
+    if r == -ADB_E_FAIL:
+        return "ADB_FAIL"
+    return ws_err_name(r)
+
+def adb_connect(port: int, timeout_ms: int) -> int:
+    """Connect to the adb server on 127.0.0.1:port and set TCP_NODELAY.
+    The socket or -code."""
+    fd: int = ws_connect("127.0.0.1", port, timeout_ms)
+    if fd < 0:
+        return fd
+    nd: int = ws_set_nodelay(fd, True)
+    if nd < 0:
+        ws_close(fd)
+        return nd
+    return fd
+
+def adb_send_request(fd: int, cmd: str, deadline_ms: int) -> int:
+    """Send one framed request (hostproto.host_request_frame). Bytes or -code."""
+    frame: str = host_request_frame(cmd)
+    return ws_send_text(fd, frame, deadline_ms)
+
+def adb_read_ascii(fd: int, n: int, deadline_ms: int) -> AdbReply:
+    """Read exactly n bytes and return them as text (the protocol is ASCII)."""
+    if n == 0:
+        return AdbReply(0, True, "")
+    buf: bytearray = bytearray(n)
+    r: int = ws_recv_exact(fd, buf, 0, n, deadline_ms)
+    if r < 0:
+        return AdbReply(r, False, "")
+    return AdbReply(n, True, buf.decode_utf8(n))
+
+def adb_read_status(fd: int, deadline_ms: int) -> int:
+    """Read the 4-byte status: 1 = OKAY, 0 = FAIL, or -code."""
+    st: AdbReply = adb_read_ascii(fd, 4, deadline_ms)
+    if st.rc < 0:
+        return st.rc
+    if is_okay_status(st.text):
+        return 1
+    if is_fail_status(st.text):
+        return 0
+    return -ADB_E_PROTOCOL
+
+def _adb_hex4_ok(t: str) -> bool:
+    if len(t) != 4:
+        return False
+    i: int = 0
+    while i < 4:
+        c: int = ord(t[i])
+        ok: bool = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not ok:
+            return False
+        i += 1
+    return True
+
+def adb_read_hex4_text(fd: int, deadline_ms: int) -> AdbReply:
+    """Read <4 hex digits length><text>."""
+    h: AdbReply = adb_read_ascii(fd, 4, deadline_ms)
+    if h.rc < 0:
+        return h
+    if not _adb_hex4_ok(h.text):
+        return AdbReply(-ADB_E_PROTOCOL, False, "")
+    n: int = hex4_len_of(h.text)
+    return adb_read_ascii(fd, n, deadline_ms)
+
+def adb_request(fd: int, cmd: str, deadline_ms: int) -> AdbReply:
+    """Send a request whose OKAY carries no payload (host:transport...,
+    a device service). okay=True on OKAY; on FAIL okay=False and text is the
+    server's message."""
+    s: int = adb_send_request(fd, cmd, deadline_ms)
+    if s < 0:
+        return AdbReply(s, False, "")
+    st: int = adb_read_status(fd, deadline_ms)
+    if st < 0:
+        return AdbReply(st, False, "")
+    if st == 1:
+        return AdbReply(0, True, "")
+    msg: AdbReply = adb_read_hex4_text(fd, deadline_ms)
+    if msg.rc < 0:
+        return AdbReply(msg.rc, False, "")
+    return AdbReply(0, False, msg.text)
+
+def adb_host_query(fd: int, cmd: str, deadline_ms: int) -> AdbReply:
+    """Send a host query whose OKAY is followed by <hex4><text>
+    (host:version, host:devices-l, ...)."""
+    s: int = adb_send_request(fd, cmd, deadline_ms)
+    if s < 0:
+        return AdbReply(s, False, "")
+    st: int = adb_read_status(fd, deadline_ms)
+    if st < 0:
+        return AdbReply(st, False, "")
+    body: AdbReply = adb_read_hex4_text(fd, deadline_ms)
+    if body.rc < 0:
+        return AdbReply(body.rc, False, "")
+    return AdbReply(len(body.text), st == 1, body.text)
+
+def adb_count_lines(text: str) -> int:
+    """Non-empty lines of a host:devices / host:devices-l payload: one per
+    device."""
+    n: int = 0
+    cur: int = 0
+    i: int = 0
+    while i < len(text):
+        c: int = ord(text[i])
+        if c == 10:
+            if cur > 0:
+                n += 1
+            cur = 0
+        elif c != 13 and c != 32 and c != 9:
+            cur += 1
+        i += 1
+    if cur > 0:
+        n += 1
+    return n
+
+# ------------------------------------------------- listener table check ---
+
+# DWORD GetExtendedTcpTable(PVOID pTcpTable, PDWORD pdwSize, BOOL bOrder,
+#                           ULONG ulAf, TCP_TABLE_CLASS TableClass, ULONG Reserved)
+@extern("C", dll="iphlpapi.dll")
+def GetExtendedTcpTable(table: list[u8], size: list[u32], order: i32, af: u32, table_class: i32, reserved: u32) -> u32:
+    pass
+
+def adb_tcp_listening(port: int) -> int:
+    """1 when some process listens on TCP port `port` on 0.0.0.0 or
+    127.0.0.1, 0 when not, -code when the table cannot be read. Reads the
+    system table (TCP_TABLE_BASIC_LISTENER); opens no socket.
+    MIB_TCPTABLE: dwNumEntries u32 @0, then MIB_TCPROW[n] of 20 bytes from @4:
+    dwState @0, dwLocalAddr @4 (network order), dwLocalPort @8 (network
+    order in the low 16 bits), dwRemoteAddr @12, dwRemotePort @16."""
+    size: list[u32] = [u32(0)]
+    empty: bytearray = bytearray(4)
+    rc: int = int(GetExtendedTcpTable(empty, size, i32(0), u32(2), i32(0), u32(0)))
+    if rc != 0 and rc != 122:                   # 122 = ERROR_INSUFFICIENT_BUFFER
+        return -rc
+    tries: int = 0
+    while tries < 4:
+        need: int = int(size[0]) + 4096
+        tab: bytearray = bytearray(need)
+        size[0] = u32(need)
+        rc2: int = int(GetExtendedTcpTable(tab, size, i32(0), u32(2), i32(0), u32(0)))
+        if rc2 == 0:
+            cnt: int = tab.read_u32_le(0)
+            i: int = 0
+            while i < cnt:
+                row: int = 4 + i * 20
+                laddr: int = tab.read_u32_be(row + 4)
+                praw: int = tab.read_u32_le(row + 8)
+                lport: int = ((praw & 255) << 8) | ((praw >> 8) & 255)
+                if lport == port and (laddr == 0 or laddr == 2130706433):
+                    return 1
+                i += 1
+            return 0
+        if rc2 != 122:
+            return -rc2
+        tries += 1
+    return -WSAEINVAL

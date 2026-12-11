@@ -1,0 +1,151 @@
+# tigr-winsock / test_echo_large.tg - a 6 MiB payload echoed through a loopback
+# connection, both ends in this process, driven by one WsPoller loop. Sends,
+# reads and echoes use odd chunk sizes (1 byte .. 64 KiB + 1), never blocking:
+# every transfer is ws_send_some / ws_recv_some(timeout 0) after the poller
+# reported readiness.
+
+from ws_sock import ws_init, ws_cleanup, ws_now_ms, ws_err_name, ws_listen, ws_local_port, ws_connect, ws_accept, ws_set_nodelay, ws_send_some, ws_recv_some, ws_shutdown, ws_close, WsPoller, WS_WANT_READ, WS_WANT_WRITE, WS_SHUT_WR, WSAETIMEDOUT
+from ws_testkit import wt_check, wt_check_eq, wt_finish, wt_pattern, wt_same
+
+TOTAL: int = 6 * 1024 * 1024 + 3
+
+def chunk_at(k: int) -> int:
+    sizes: list[int] = [1, 7, 333, 4099, 65537, 17, 1499, 32771, 2, 9973]
+    return sizes[k % 10]
+
+wt_check_eq(ws_init(), 0, "WSAStartup")
+lfd: int = ws_listen(0)
+port: int = ws_local_port(lfd)
+cfd: int = ws_connect("127.0.0.1", port, 2000)
+sfd: int = ws_accept(lfd, 2000)
+wt_check(cfd >= 0 and sfd >= 0, "connected pair")
+wt_check_eq(ws_set_nodelay(cfd, True), 0, "nodelay")
+
+src: bytearray = bytearray(TOTAL)
+wt_pattern(src, 12345)
+dst: bytearray = bytearray(TOTAL)
+pend: bytearray = bytearray(70000)     # server: bytes read, not yet echoed
+pend_off: int = 0
+pend_len: int = 0
+
+sent: int = 0          # client -> server
+echoed: int = 0        # server -> client
+got: int = 0           # client received
+server_read: int = 0
+client_eof_sent: bool = False
+server_eof_seen: bool = False
+server_closed_write: bool = False
+client_eof_seen: bool = False
+k_send: int = 0
+k_srv: int = 0
+k_cli: int = 0
+loops: int = 0
+send_calls: int = 0
+errors: int = 0
+
+p: WsPoller = WsPoller()
+t0: int = ws_now_ms()
+while not client_eof_seen and errors == 0 and loops < 2000000:
+    loops += 1
+    cflags: int = WS_WANT_READ
+    if sent < TOTAL:
+        cflags = cflags | WS_WANT_WRITE
+    p.set(cfd, cflags)
+    sflags: int = 0
+    if pend_len == 0 and not server_eof_seen:
+        sflags = WS_WANT_READ
+    if pend_len > 0:
+        sflags = sflags | WS_WANT_WRITE
+    p.set(sfd, sflags)
+    n: int = p.wait(5000)
+    if n <= 0:
+        print("poll returned " + str(n) + " " + ws_err_name(n))
+        errors += 1
+    # client writes
+    if cfd in p.writable and sent < TOTAL:
+        want: int = chunk_at(k_send)
+        k_send += 1
+        if TOTAL - sent < want:
+            want = TOTAL - sent
+        r: int = ws_send_some(cfd, src, sent, want)
+        send_calls += 1
+        if r < 0:
+            print("client send: " + ws_err_name(r))
+            errors += 1
+        else:
+            sent += r
+        if sent == TOTAL and not client_eof_sent:
+            ws_shutdown(cfd, WS_SHUT_WR)
+            client_eof_sent = True
+    # server reads into pend when empty
+    if sfd in p.readable and pend_len == 0 and not server_eof_seen:
+        want2: int = chunk_at(k_srv + 3)
+        k_srv += 1
+        r2: int = ws_recv_some(sfd, pend, 0, want2, 0)
+        if r2 == 0:
+            server_eof_seen = True
+        elif r2 == -WSAETIMEDOUT:
+            pass
+        elif r2 < 0:
+            print("server recv: " + ws_err_name(r2))
+            errors += 1
+        else:
+            pend_off = 0
+            pend_len = r2
+            server_read += r2
+    # server echoes
+    if sfd in p.writable and pend_len > 0:
+        r3: int = ws_send_some(sfd, pend, pend_off, pend_len)
+        if r3 < 0:
+            print("server send: " + ws_err_name(r3))
+            errors += 1
+        else:
+            pend_off += r3
+            pend_len -= r3
+            echoed += r3
+    if server_eof_seen and pend_len == 0 and not server_closed_write:
+        ws_shutdown(sfd, WS_SHUT_WR)
+        server_closed_write = True
+    # client reads
+    if cfd in p.readable:
+        want3: int = chunk_at(k_cli + 6)
+        k_cli += 1
+        room: int = TOTAL - got
+        if room == 0:
+            room = 1
+            r4: int = ws_recv_some(cfd, pend, 0, 1, 0)   # only EOF may come now
+            if r4 == 0:
+                client_eof_seen = True
+            elif r4 > 0:
+                print("client got bytes beyond TOTAL")
+                errors += 1
+        else:
+            if room < want3:
+                want3 = room
+            r5: int = ws_recv_some(cfd, dst, got, want3, 0)
+            if r5 == 0:
+                client_eof_seen = True
+            elif r5 == -WSAETIMEDOUT:
+                pass
+            elif r5 < 0:
+                print("client recv: " + ws_err_name(r5))
+                errors += 1
+            else:
+                got += r5
+t1: int = ws_now_ms()
+
+wt_check_eq(errors, 0, "no socket errors")
+wt_check_eq(sent, TOTAL, "all bytes sent")
+wt_check_eq(server_read, TOTAL, "server read all bytes")
+wt_check_eq(echoed, TOTAL, "server echoed all bytes")
+wt_check_eq(got, TOTAL, "client received all bytes")
+wt_check(client_eof_seen and server_eof_seen, "EOF seen at both ends")
+wt_check(wt_same(src, dst, TOTAL), "6 MiB echo content identical")
+wt_check(send_calls > 100, "many odd-sized sends (" + str(send_calls) + ")")
+print("echoed " + str(TOTAL) + " bytes, poll loops=" + str(loops) + ", " + str(t1 - t0) + " ms")
+
+ws_close(cfd)
+ws_close(sfd)
+ws_close(lfd)
+ws_cleanup()
+wt_finish("test_echo_large")

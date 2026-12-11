@@ -1,0 +1,16 @@
+# Compatibility entry for ws_sock.
+from winsock.tcp.ws_sock import WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP, WS_SOL_SOCKET, WS_SO_ERROR, WS_TCP_NODELAY, WS_FIONBIO, WS_INVALID_SOCKET
+from winsock.tcp.ws_sock import WS_SHUT_RD, WS_SHUT_WR, WS_SHUT_BOTH, WS_POLLRDNORM, WS_POLLRDBAND, WS_POLLIN, WS_POLLWRNORM, WS_POLLERR
+from winsock.tcp.ws_sock import WS_POLLHUP, WS_POLLNVAL, WS_WANT_READ, WS_WANT_WRITE, WSAEINTR, WSAEACCES, WSAEFAULT, WSAEINVAL
+from winsock.tcp.ws_sock import WSAEMFILE, WSAEWOULDBLOCK, WSAEINPROGRESS, WSAEALREADY, WSAENOTSOCK, WSAEMSGSIZE, WSAEADDRINUSE, WSAEADDRNOTAVAIL
+from winsock.tcp.ws_sock import WSAENETDOWN, WSAENETUNREACH, WSAENETRESET, WSAECONNABORTED, WSAECONNRESET, WSAENOBUFS, WSAEISCONN, WSAENOTCONN
+from winsock.tcp.ws_sock import WSAESHUTDOWN, WSAETIMEDOUT, WSAECONNREFUSED, WSAEHOSTUNREACH, WSASYSNOTREADY, WSAVERNOTSUPPORTED, WSANOTINITIALISED, WSAHOST_NOT_FOUND
+from winsock.tcp.ws_sock import WSATRY_AGAIN, WSANO_DATA, WS_E_EOF, WS_E_BADADDR, _WS_WSADATA_SIZE, _WS_SOCKADDR_IN_SIZE, _WS_POLLFD_SIZE, _WS_FD_SET_SIZE
+from winsock.tcp.ws_sock import WSAStartup, WSACleanup, WSAGetLastError, socket, closesocket, connect, bind, listen
+from winsock.tcp.ws_sock import accept, getsockname, send, recv, ioctlsocket, setsockopt, getsockopt, shutdown
+from winsock.tcp.ws_sock import WSAPoll, select, getaddrinfo, freeaddrinfo, _ws_started, _ws_done, ws_now_ms, ws_deadline
+from winsock.tcp.ws_sock import ws_remaining, ws_err_name, WsError, ws_error, ws_is_timeout, _ws_last, ws_init, ws_cleanup
+from winsock.tcp.ws_sock import ws_parse_ipv4, ws_ipv4_text, ws_resolve_ipv4, ws_sockaddr_in, ws_set_nonblocking, ws_set_nodelay, ws_get_nodelay, ws_so_error
+from winsock.tcp.ws_sock import ws_close, ws_shutdown, _ws_new_tcp, _ws_clamp_timeout, ws_wait, _ws_fdset_one, ws_connect, ws_listen_on
+from winsock.tcp.ws_sock import ws_listen, ws_local_port, ws_accept, _ws_range_ok, ws_send_some, ws_recv_some, ws_send_all, ws_recv_exact
+from winsock.tcp.ws_sock import ws_last_count, ws_send_text, _ws_poll_call, _ws_pfd_grow, _ws_pfd_put, _ws_pfd_revents, WsPoller

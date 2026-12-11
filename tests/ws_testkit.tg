@@ -1,0 +1,55 @@
+# tigr-winsock / ws_testkit.tg - pass/fail counters shared by the test programs.
+
+import sys
+
+_wt_passed: int = 0
+_wt_failed: int = 0
+
+def wt_check(ok: bool, what: str) -> None:
+    global _wt_passed
+    global _wt_failed
+    if ok:
+        _wt_passed += 1
+    else:
+        _wt_failed += 1
+        print("FAIL: " + what)
+
+def wt_check_eq(got: int, want: int, what: str) -> None:
+    wt_check(got == want, what + " (got " + str(got) + ", want " + str(want) + ")")
+
+def wt_finish(name: str) -> None:
+    """Print the summary line and exit non-zero when anything failed."""
+    print(name + ": passed=" + str(_wt_passed) + " failed=" + str(_wt_failed))
+    if _wt_failed != 0:
+        sys.exit(1)
+    sys.exit(0)
+
+def wt_pattern(buf: bytearray, seed: int) -> None:
+    """Fill buf with a deterministic byte pattern (an LCG; no `random` natively)."""
+    x: int = seed & 2147483647
+    i: int = 0
+    n: int = len(buf)
+    while i < n:
+        x = (x * 1103515245 + 12345) & 2147483647
+        buf[i] = u8((x >> 16) & 255)
+        i += 1
+
+def wt_same(a: bytearray, b: bytearray, n: int) -> bool:
+    if len(a) < n or len(b) < n:
+        return False
+    i: int = 0
+    while i < n:
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+def wt_same_at(a: bytearray, aoff: int, b: bytearray, boff: int, n: int) -> bool:
+    if aoff + n > len(a) or boff + n > len(b):
+        return False
+    i: int = 0
+    while i < n:
+        if a[aoff + i] != b[boff + i]:
+            return False
+        i += 1
+    return True
